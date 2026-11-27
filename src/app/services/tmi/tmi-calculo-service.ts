@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
 import { HttpClient, HttpResponse } from '@angular/common/http';
-import { Observable, catchError, from, map, switchMap, throwError } from 'rxjs';
+import { Observable, catchError, from, map, shareReplay, switchMap, throwError } from 'rxjs';
 import { Backend } from '../../model/api';
 import {
   TmiCambioConfig, TmiDashboardDatos, TmiFilaCambiada, TmiJustificacion, TmiOrigenDatos, TmiPeriodoCalculo,
@@ -16,6 +16,8 @@ const justificacion_url = Backend.apiTmi + '/justificacion';
 const resultado_url = Backend.apiTmi + '/resultado';
 const dashboard_url = Backend.apiTmi + '/dashboard';
 const excel_url = Backend.apiTmi + '/excel';
+/** Cuánto se reusa en el navegador el dashboard ya pedido (el backend guarda su cálculo 10 min). */
+const DASHBOARD_CACHE_MS = 5 * 60 * 1000;
 const TIPO_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 /** Guarda en el equipo el Excel de una respuesta blob; devuelve el nombre del archivo. */
@@ -87,10 +89,21 @@ export class TmiCalculoService {
   }
   /** Datos del dashboard del periodo (AAAAMM): con origen ACTUAL, calculado al momento con los datos de hoy; sin él,
    *  el resultado oficial (el guardado del cierre). */
-  getDashboard(periodo: string, origen?: 'ACTUAL') {
+  getDashboard(periodo: string, origen?: 'ACTUAL'): Observable<TmiDashboardDatos> {
+    const clave = `${periodo}|${origen ?? ''}`;
+    const guardado = this.dashboardCache.get(clave);
+    if (guardado && Date.now() - guardado.t < DASHBOARD_CACHE_MS) return guardado.obs;
     const params = origen ? { origen } : undefined;
-    return this.http.get<TmiDashboardDatos>(`${dashboard_url}/${periodo}`, { params });
+    // Compartido entre los dos tableros: el pedido sigue aunque se salga de la pantalla que lo hizo (refCount false),
+    // y la otra pantalla usa la misma respuesta en vez de pedir otra vez el cálculo en tiempo real.
+    const obs = this.http.get<TmiDashboardDatos>(`${dashboard_url}/${periodo}`, { params }).pipe(
+      catchError((e) => { this.dashboardCache.delete(clave); return throwError(() => e); }),
+      shareReplay({ bufferSize: 1, refCount: false }),
+    );
+    this.dashboardCache.set(clave, { obs, t: Date.now() });
+    return obs;
   }
+  private readonly dashboardCache = new Map<string, { obs: Observable<TmiDashboardDatos>; t: number }>();
   /** ids: indicadores que lleva el Excel; sin ids, todos. */
   getExcel(periodo: string, calcular: boolean, ids?: number[], origen?: TmiOrigenDatos) {
     const filtro = (ids?.length ? `&indicadores=${ids.join(',')}` : '') + (origen ? `&origen=${origen}` : '');
